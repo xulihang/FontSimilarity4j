@@ -12,6 +12,9 @@ import org.opencv.imgcodecs.Imgcodecs;
 import org.opencv.imgproc.Imgproc;
 
 import java.nio.FloatBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +33,9 @@ import java.util.Map;
  */
 public class FontSimilarity {
 
-    private static final int NUM_FONTS = 6150;
+    /** Dimension of the L2-normalised font probability vector. */
+    public static final int EMBEDDING_DIM = 6150;
+    private static final int NUM_FONTS = EMBEDDING_DIM;
     private static final int INPUT_SIZE = 512;
     private static final int CHANNELS = 3;
 
@@ -39,6 +44,8 @@ public class FontSimilarity {
     private final String inputName;
     private final boolean gray;
     private final int batchSize;
+    private final String modelPath;
+    private final String modelFingerprint;
     private double lastRunMs = -1;
 
     static {
@@ -64,11 +71,40 @@ public class FontSimilarity {
         this.inputName = session.getInputNames().iterator().next();
         this.gray = gray;
         this.batchSize = Math.max(1, batchSize);
+        this.modelPath = modelPath;
+        this.modelFingerprint = computeModelFingerprint(modelPath);
     }
 
     /** Last inference time in ms (pure session.run(), no preprocessing). */
     public double getLastRunMs() {
         return lastRunMs;
+    }
+
+    /** Dimension of the embedding vector (6150). */
+    public int getEmbeddingDim() {
+        return NUM_FONTS;
+    }
+
+    /** Whether images are converted to grayscale during preprocessing. */
+    public boolean isGray() {
+        return gray;
+    }
+
+    /** Fingerprint of the loaded ONNX model (file size + last-modified time) used to validate disk caches. */
+    public String getModelFingerprint() {
+        return modelFingerprint;
+    }
+
+    private static String computeModelFingerprint(String modelPath) {
+        try {
+            Path path = Paths.get(modelPath);
+            if (Files.isRegularFile(path)) {
+                return Files.size(path) + ":" + Files.getLastModifiedTime(path).toMillis();
+            }
+        } catch (Exception ignored) {
+            // Fall through to the path-only fingerprint.
+        }
+        return "path:" + modelPath;
     }
 
     public void close() throws OrtException {
@@ -121,6 +157,44 @@ public class FontSimilarity {
     /** L2-normalised 6150-dim font probability vector of a single image. */
     public float[] embed(Mat image) throws OrtException {
         return embedBatch(new Mat[]{image})[0];
+    }
+
+    /**
+     * Score a precomputed query embedding against precomputed reference embeddings.
+     * No ONNX inference is done here: only dot products.
+     *
+     * @return max cosine similarity, or 0 if refVectors is null/empty
+     */
+    public double score(float[] queryVector, float[][] refVectors) {
+        if (refVectors == null || refVectors.length == 0) return 0.0;
+        double best = 0.0;
+        for (float[] ref : refVectors) {
+            double sim = cosine(queryVector, ref);
+            if (sim > best) best = sim;
+        }
+        return best;
+    }
+
+    /** Like {@link #score(float[], float[][])} but embeds only the query image. */
+    public double score(Mat query, float[][] refVectors) throws OrtException {
+        if (refVectors == null || refVectors.length == 0) return 0.0;
+        return score(embed(query), refVectors);
+    }
+
+    /** One cosine score per precomputed reference vector (in input order). */
+    public double[] scoreAll(float[] queryVector, float[][] refVectors) {
+        if (refVectors == null || refVectors.length == 0) return new double[0];
+        double[] scores = new double[refVectors.length];
+        for (int i = 0; i < refVectors.length; i++) {
+            scores[i] = cosine(queryVector, refVectors[i]);
+        }
+        return scores;
+    }
+
+    /** Like {@link #scoreAll(float[], float[][])} but embeds only the query image. */
+    public double[] scoreAll(Mat query, float[][] refVectors) throws OrtException {
+        if (refVectors == null || refVectors.length == 0) return new double[0];
+        return scoreAll(embed(query), refVectors);
     }
 
     /** L2-normalised 6150-dim font probability vectors for a batch of images. */
@@ -254,6 +328,16 @@ public class FontSimilarity {
         double s = 0.0;
         for (int i = 0; i < a.length; i++) s += (double) a[i] * b[i];
         return s;
+    }
+
+    /** Cosine similarity of two embeddings (both are expected to be L2-normalised). */
+    public static double cosine(float[] a, float[] b) {
+        if (a == null || b == null || a.length != b.length) {
+            throw new IllegalArgumentException(
+                    "Embedding vectors must be non-null and have the same length: "
+                            + (a == null ? "null" : a.length) + " vs " + (b == null ? "null" : b.length));
+        }
+        return dot(a, b);
     }
 
     /** Convenience: read an image as OpenCV Mat (BGR, IMREAD_COLOR). */
