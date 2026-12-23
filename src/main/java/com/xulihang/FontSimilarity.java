@@ -11,6 +11,7 @@ import org.opencv.core.Size;
 import org.opencv.imgcodecs.Imgcodecs;
 import org.opencv.imgproc.Imgproc;
 
+import java.io.IOException;
 import java.nio.FloatBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -340,10 +341,25 @@ public class FontSimilarity {
         return dot(a, b);
     }
 
-    /** Convenience: read an image as OpenCV Mat (BGR, IMREAD_COLOR). */
+    /**
+     * Convenience: read an image as OpenCV Mat (BGR, IMREAD_COLOR).
+     * Reads via java.nio instead of Imgcodecs.imread so non-ASCII (e.g. Chinese) paths work on Windows.
+     */
     public static Mat readImage(String path) {
-        Mat m = Imgcodecs.imread(path, Imgcodecs.IMREAD_COLOR);
-        if (m == null || m.empty()) throw new IllegalArgumentException("Cannot read image: " + path);
-        return m;
+        byte[] bytes;
+        try {
+            bytes = Files.readAllBytes(Paths.get(path));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Cannot read image: " + path, e);
+        }
+        Mat buf = new Mat(1, bytes.length, CvType.CV_8UC1);
+        try {
+            buf.put(0, 0, bytes);
+            Mat m = Imgcodecs.imdecode(buf, Imgcodecs.IMREAD_COLOR);
+            if (m == null || m.empty()) throw new IllegalArgumentException("Cannot decode image: " + path);
+            return m;
+        } finally {
+            buf.release();
+        }
     }
 }
