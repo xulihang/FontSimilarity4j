@@ -230,8 +230,66 @@ public class FontSimilarity {
     }
 
     // ------------------------------------------------------------------
+    // Full model output (font classes + direction + colours / geometry regression)
+    // ------------------------------------------------------------------
+
+    /**
+     * Full yuzu font detector output for one text crop: top font classes, direction,
+     * text/stroke colour, text size, stroke width, line spacing and angle.
+     *
+     * <p>Unlike {@link #embed(Mat)} this always feeds the colour image (gray=false) so the
+     * colour regression values are meaningful.
+     */
+    public FontDetectionResult detect(Mat image, int topK) throws OrtException {
+        float[][] out = runRaw(new Mat[]{image}, false);
+        return new FontDetectionResult(out[0], topK, image.cols(), image.rows());
+    }
+
+    /** Like {@link #detect(Mat, int)} with topK = 5. */
+    public FontDetectionResult detect(Mat image) throws OrtException {
+        return detect(image, 5);
+    }
+
+    /** Full model output as a Map (see {@link FontDetectionResult#toMap()}), handy for dynamic callers. */
+    public Map<String, Object> detectToMap(Mat image, int topK) throws OrtException {
+        return detect(image, topK).toMap();
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /** Runs the model and returns the raw logits for each image (boolean controls gray preprocessing). */
+    private float[][] runRaw(Mat[] images, boolean preprocessGray) throws OrtException {
+        float[][] out = new float[images.length][];
+        int batch = Math.max(1, batchSize);
+        for (int start = 0; start < images.length; start += batch) {
+            int end = Math.min(images.length, start + batch);
+            int n = end - start;
+            float[] input = new float[n * CHANNELS * INPUT_SIZE * INPUT_SIZE];
+            for (int i = 0; i < n; i++) {
+                preprocess(images[start + i], input, i * CHANNELS * INPUT_SIZE * INPUT_SIZE, preprocessGray);
+            }
+            OnnxTensor tensor = OnnxTensor.createTensor(
+                    env, FloatBuffer.wrap(input), new long[]{n, CHANNELS, INPUT_SIZE, INPUT_SIZE});
+            try {
+                long t = System.nanoTime();
+                OrtSession.Result result = session.run(Map.of(inputName, tensor));
+                lastRunMs = (System.nanoTime() - t) / 1e6;
+                try {
+                    float[][] logits = (float[][]) result.get(0).getValue();
+                    for (int i = 0; i < n; i++) {
+                        out[start + i] = logits[i];
+                    }
+                } finally {
+                    result.close();
+                }
+            } finally {
+                tensor.close();
+            }
+        }
+        return out;
+    }
 
     /**
      * Writes BGR/gray image as CHW float32 (0..1) into {@code dst}.
@@ -240,6 +298,10 @@ public class FontSimilarity {
      * convert("RGB") -> convert("L").convert("RGB") -> Resize(512,512, bicubic) -> /255.
      */
     private void preprocess(Mat image, float[] dst, int offset) {
+        preprocess(image, dst, offset, gray);
+    }
+
+    private void preprocess(Mat image, float[] dst, int offset, boolean grayEnabled) {
         Mat rgb = image;
         Mat owned = null;
         if (image.channels() == 1) {
@@ -251,7 +313,7 @@ public class FontSimilarity {
             Imgproc.cvtColor(image, owned, Imgproc.COLOR_BGRA2BGR);
             rgb = owned;
         }
-        if (gray) {
+        if (grayEnabled) {
             Mat g = new Mat();
             Imgproc.cvtColor(rgb, g, Imgproc.COLOR_BGR2GRAY);
             if (owned != null) owned.release();
